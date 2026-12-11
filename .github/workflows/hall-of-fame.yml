@@ -1,0 +1,115 @@
+name: Hall of Fame
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+# one writer at a time; every run drains ALL open score issues, so a superseded run loses nothing
+concurrency:
+  group: hall-of-fame
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.issue.title, '[score]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          SCORE_SALT: ${{ secrets.SCORE_SALT }}
+        with:
+          script: |
+            // Issue titles and bodies are untrusted input: they are only ever parsed as data here.
+            const { owner, repo } = context.repo;
+            const FILE = 'leaderboard.json', TOP = 15, MAX_LEVEL = 60;
+            const salt = process.env.SCORE_SALT || '';
+            const COUNTRIES = new Set(('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ ' +
+              'CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR ' +
+              'GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP ' +
+              'KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ ' +
+              'NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW ' +
+              'SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ ' +
+              'UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW').split(' '));
+
+            function cyrb53(str, seed = 0) {
+              let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
+              for (let i = 0, ch; i < str.length; i++) {
+                ch = str.charCodeAt(i);
+                h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
+              }
+              h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+              h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+              return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+            }
+            const sign = e => cyrb53([e.mode, e.name, e.country, e.score, e.level, e.ts, salt].join('|'), e.score % 9973);
+
+            function validate(issue) {
+              const m = /```json\s*([\s\S]*?)```/.exec(issue.body || '');
+              if (!m) return { error: 'no score payload found' };
+              let e;
+              try { e = JSON.parse(m[1]); } catch (err) { return { error: 'payload is not valid JSON' }; }
+              if (!e || typeof e !== 'object' || e.v !== 1) return { error: 'unsupported payload version' };
+              if (e.mode !== 'classic' && e.mode !== 'modern') return { error: 'unknown mode' };
+              if (typeof e.name !== 'string' || !/^[A-Z0-9]{3}$/.test(e.name)) return { error: 'initials must be 3 characters A-Z / 0-9' };
+              if (typeof e.country !== 'string' || !COUNTRIES.has(e.country)) return { error: 'unknown country code' };
+              if (!Number.isInteger(e.score) || e.score < 1 || e.score > 99999999) return { error: 'score out of range' };
+              if (!Number.isInteger(e.level) || e.level < 1 || e.level > MAX_LEVEL) return { error: 'stage out of range' };
+              if (e.score > e.level * 90000 + 60000) return { error: 'score is not plausible for that stage' };
+              if (!Number.isInteger(e.ts) || Math.abs(Date.now() / 1000 - e.ts) > 3 * 86400) return { error: 'submission is too old' };
+              if (!salt) return { error: 'server is missing its integrity key' };
+              if (typeof e.sig !== 'string' || e.sig !== sign(e)) return { error: 'integrity check failed' };
+              return { mode: e.mode, entry: { name: e.name, country: e.country, score: e.score, level: e.level, ts: e.ts } };
+            }
+
+            const open = await github.paginate(github.rest.issues.listForRepo,
+              { owner, repo, state: 'open', per_page: 100, sort: 'created', direction: 'asc' });
+            const pending = open.filter(i => !i.pull_request && (i.title || '').startsWith('[score]'));
+            if (!pending.length) { core.info('nothing to do'); return; }
+
+            let sha, board = {};
+            try {
+              const res = await github.rest.repos.getContent({ owner, repo, path: FILE });
+              sha = res.data.sha;
+              board = JSON.parse(Buffer.from(res.data.content, 'base64').toString('utf8'));
+            } catch (err) { if (err.status !== 404) throw err; }
+            for (const mode of ['classic', 'modern']) if (!Array.isArray(board[mode])) board[mode] = [];
+
+            const results = [];
+            let changed = false;
+            for (const issue of pending) {
+              const v = validate(issue);
+              if (v.error) { results.push({ issue, msg: `Not recorded: ${v.error}.` }); continue; }
+              const list = board[v.mode], e = v.entry;
+              if (list.some(x => x.name === e.name && x.country === e.country && x.score === e.score && x.ts === e.ts)) {
+                results.push({ issue, msg: 'This run is already recorded.' }); continue;
+              }
+              list.push(e);
+              list.sort((a, b) => b.score - a.score || b.level - a.level || a.ts - b.ts);
+              const rank = list.indexOf(e) + 1;
+              if (list.length > TOP) list.length = TOP;
+              if (rank <= TOP) {
+                changed = true;
+                results.push({ issue, msg: `🏆 **${e.name}** enters the ${v.mode} Hall of Fame at rank **#${rank}** with ${e.score.toLocaleString('en-US')} points.` });
+              } else {
+                results.push({ issue, msg: `Thanks for playing! This run did not reach the ${v.mode} top ${TOP}.` });
+              }
+            }
+
+            if (changed) {
+              board = { updated: new Date().toISOString(), classic: board.classic, modern: board.modern };
+              await github.rest.repos.createOrUpdateFileContents({
+                owner, repo, path: FILE, sha, message: 'Update Hall of Fame',
+                content: Buffer.from(JSON.stringify(board, null, 1) + '\n').toString('base64'),
+              });
+            }
+            for (const r of results) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: r.issue.number, body: r.msg });
+              await github.rest.issues.update({ owner, repo, issue_number: r.issue.number, state: 'closed' });
+              try { await github.rest.issues.lock({ owner, repo, issue_number: r.issue.number }); } catch (err) { core.info('lock skipped'); }
+            }
+            core.info(`processed ${results.length} submission(s), leaderboard ${changed ? 'updated' : 'unchanged'}`);
