@@ -1,5 +1,21 @@
 {
- "updated": null,
- "classic": [],
- "modern": []
+ "updated": "2026-12-11T02:55:34.555Z",
+ "classic": [
+  {
+   "name": "TST",
+   "country": "KR",
+   "score": 4321,
+   "level": 2,
+   "ts": 1796957626
+  }
+ ],
+ "modern": [
+  {
+   "name": "TS2",
+   "country": "US",
+   "score": 98765,
+   "level": 7,
+   "ts": 1796957626
+  }
+ ]
 }
